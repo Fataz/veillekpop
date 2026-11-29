@@ -1,0 +1,338 @@
+import datetime as dt
+import html
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+import feedparser
+import requests
+from google import genai
+from google.genai import types
+from pydantic import BaseModel
+
+SEEN_FILE = Path("seen_videos.json")
+KEEP_DAYS = 30
+HOURS_BACK = 5
+
+# Requête OR unique : 100 unités par appel (600/jour à raison d'un passage toutes les 4 h)
+QUERY_OR = (
+    '"BABYMONSTER"|"ILLIT"|"RESCENE"|"NMIXX"|"aespa"|"OURBIRTHDAY"|'
+    '"ALLDAY PROJECT"|"MEOVV"|"i-dle"|"(G)I-DLE"|"LE SSERAFIM"|"ITZY"|"izna"'
+)
+
+# Motifs de détection locale (le mot "idle" seul est volontairement exclu)
+GROUPS = {
+    "BABYMONSTER": r"baby\s?monster",
+    "ILLIT": r"\billit\b",
+    "RESCENE": r"\brescene\b",
+    "NMIXX": r"\bnmixx\b",
+    "aespa": r"\baespa\b",
+    "OURBIRTHDAY": r"\bour\s?birthday\b",
+    "ALLDAY PROJECT": r"\ball\s?day\s?project\b",
+    "MEOVV": r"\bmeovv\b",
+    "(G)I-DLE": r"\(?g\)?[\s-]?i-?dle\b|\bi-dle\b|여자아이들",
+    "LE SSERAFIM": r"\ble\s?sserafim\b",
+    "ITZY": r"\bitzy\b",
+    "izna": r"\bizna\b",
+}
+GROUP_PATTERNS = {g: re.compile(p, re.IGNORECASE) for g, p in GROUPS.items()}
+
+# Chaînes officielles déjà suivies (ex. dans NewPipe) : ignorées dans la recherche.
+# Comparaison sur le nom exact de la chaîne, sans tenir compte de la casse : à ajuster.
+IGNORED_CHANNELS = {
+    "BABYMONSTER", "ILLIT", "RESCENE", "NMIXX", "aespa", "MEOVV",
+    "(G)I-DLE", "i-dle", "LE SSERAFIM", "ITZY", "izna",
+}
+IGNORED_LOWER = {c.lower() for c in IGNORED_CHANNELS}
+
+# Filtre d'audience sur la recherche (le RSS n'est pas concerné)
+MIN_SUBSCRIBERS = 100_000          # en dessous, la chaîne est écartée
+TRUSTED_CHANNELS = set()           # toujours acceptées, quel que soit le nombre d'abonnés
+BLOCKED_CHANNELS = set()           # toujours refusées (à remplir au fil des alertes)
+TRUSTED_LOWER = {c.lower() for c in TRUSTED_CHANNELS}
+BLOCKED_LOWER = {c.lower() for c in BLOCKED_CHANNELS}
+
+
+class FilteredVideo(BaseModel):
+    id: str
+    group: str
+
+# Flux RSS gratuits (0 unité de quota) : émissions où un membre est MC.
+# Les vidéos retenues ici contournent le tri IA.
+SHOW_FILTERS = [
+    {
+        "name": "SBSKPOP X INKIGAYO",
+        "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCS_hnpJLQTvBkqALgapi_4g",
+        "keywords": ["UP코노2", "UPCONO2"],
+        "tag": "RESCENE (May & Zena MC)",
+    },
+]
+
+
+# ---------- Historique ----------
+
+def load_seen() -> dict[str, str]:
+    if not SEEN_FILE.exists():
+        return {}
+    try:
+        data = json.loads(SEEN_FILE.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return {}
+    if isinstance(data, list):  # ancien format : liste d'IDs
+        now = dt.datetime.now(dt.timezone.utc).isoformat()
+        return {vid: now for vid in data}
+    return data if isinstance(data, dict) else {}
+
+
+def save_seen(seen: dict[str, str]) -> None:
+    limit = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=KEEP_DAYS)
+    kept = {}
+    for vid, ts in seen.items():
+        try:
+            if dt.datetime.fromisoformat(ts) < limit:
+                continue
+        except ValueError:
+            pass
+        kept[vid] = ts
+    SEEN_FILE.write_text(
+        json.dumps(kept, ensure_ascii=False, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+
+
+# ---------- Sources ----------
+
+def fetch_targeted_shows() -> list[dict]:
+    videos = []
+    for cfg in SHOW_FILTERS:
+        resp = requests.get(cfg["url"], timeout=20)
+        resp.raise_for_status()
+        parsed = feedparser.parse(resp.content)
+        keywords = [kw.lower() for kw in cfg["keywords"]]
+        for entry in parsed.entries:
+            vid_id = getattr(entry, "yt_videoid", "")
+            title = getattr(entry, "title", "")
+            summary = getattr(entry, "summary", "")
+            if vid_id and any(kw in f"{title} {summary}".lower() for kw in keywords):
+                videos.append({
+                    "id": vid_id,
+                    "title": title,
+                    "channel": cfg["name"],
+                    "groups": [cfg["tag"]],
+                    "url": f"https://www.youtube.com/watch?v={vid_id}",
+                })
+    return videos
+
+
+def search_recent_videos(api_key: str, hours_back: int = HOURS_BACK) -> list[dict]:
+    published_after = (
+        dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours_back)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    params = {
+        "part": "snippet",
+        "q": QUERY_OR,
+        "type": "video",
+        "order": "date",
+        "publishedAfter": published_after,
+        "maxResults": 50,
+        "key": api_key,
+    }
+    url = "https://www.googleapis.com/youtube/v3/search"
+    videos = []
+
+    for _ in range(2):  # 2e page seulement si la 1re est pleine (+100 unités)
+        resp = requests.get(url, params=params, timeout=20)
+        resp.raise_for_status()
+        payload = resp.json()
+        for item in payload.get("items", []):
+            vid_id = item.get("id", {}).get("videoId")
+            if not vid_id:
+                continue
+            sn = item.get("snippet", {})
+            channel = html.unescape(sn.get("channelTitle", ""))
+            if channel.strip().lower() in IGNORED_LOWER | BLOCKED_LOWER:
+                continue
+            videos.append({
+                "id": vid_id,
+                "title": html.unescape(sn.get("title", "")),
+                "channel": channel,
+                "channel_id": sn.get("channelId", ""),
+                "description": html.unescape(sn.get("description", "")),
+                "url": f"https://www.youtube.com/watch?v={vid_id}",
+            })
+        token = payload.get("nextPageToken")
+        if not token:
+            break
+        params["pageToken"] = token
+    return videos
+
+
+def filter_by_audience(api_key: str, videos: list[dict]) -> list[dict]:
+    """Garde les chaînes de confiance et celles au-dessus de MIN_SUBSCRIBERS
+    (channels.list : 1 unité par lot de 50 chaînes). Compteur masqué = refusé."""
+    ids = sorted({v["channel_id"] for v in videos if v.get("channel_id")})
+    counts: dict[str, int | None] = {}
+    for i in range(0, len(ids), 50):
+        resp = requests.get(
+            "https://www.googleapis.com/youtube/v3/channels",
+            params={"part": "statistics", "id": ",".join(ids[i:i + 50]), "key": api_key},
+            timeout=20,
+        )
+        resp.raise_for_status()
+        for ch in resp.json().get("items", []):
+            st = ch.get("statistics", {})
+            counts[ch["id"]] = None if st.get("hiddenSubscriberCount") else int(st.get("subscriberCount", 0))
+
+    kept = []
+    for v in videos:
+        if v["channel"].strip().lower() in TRUSTED_LOWER:
+            kept.append(v)
+            continue
+        n = counts.get(v.get("channel_id"))
+        if n is not None and n >= MIN_SUBSCRIBERS:
+            kept.append(v)
+    return kept
+
+
+def detect_groups(video: dict) -> list[str]:
+    text = f'{video["title"]} {video["channel"]} {video.get("description", "")}'
+    return [g for g, pat in GROUP_PATTERNS.items() if pat.search(text)]
+
+
+# ---------- Tri IA ----------
+
+def filter_with_ai(videos: list[dict]) -> list[dict]:
+    """L'IA renvoie des IDs + un nom de groupe ; les liens restent ceux de Python."""
+    client = genai.Client()  # lit GEMINI_API_KEY
+    by_id = {v["id"]: v for v in videos}
+    compact = [
+        {"id": v["id"], "title": v["title"], "channel": v["channel"],
+         "groups_detected": v["groups"]}
+        for v in videos
+    ]
+    prompt = (
+        "Tu filtres des vidéos YouTube pour une veille K-pop. Garde uniquement "
+        "les vidéos réellement liées à l'un des groupes de 'groups_detected' "
+        "(clips, performances, teasers, émissions, interviews, fancams). "
+        "Écarte les faux positifs (autre sujet, simple mention). "
+        "Renvoie la liste JSON des vidéos retenues avec leur `id` et le nom du "
+        "`group` principal concerné.\n\n"
+        f"{json.dumps(compact, ensure_ascii=False)}"
+    )
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=list[FilteredVideo],
+        ),
+    )
+    result = []
+    for item in json.loads(response.text or "[]"):
+        vid = by_id.get(item.get("id"))
+        if vid:
+            kept = dict(vid)
+            kept["groups"] = [item.get("group") or ", ".join(vid["groups"])]
+            result.append(kept)
+    return result
+
+
+# ---------- Notification ----------
+
+def build_text(videos: list[dict]) -> str:
+    return "\n\n".join(
+        f'**[{", ".join(v["groups"])}]** sur *{v["channel"]}* — {v["title"]}\n{v["url"]}'
+        for v in videos
+    )
+
+
+def send_webhook(webhook_url: str, text: str) -> None:
+    if not webhook_url:
+        print(text)
+        return
+    chunk = ""
+    for block in text.split("\n\n"):
+        block = block[:1900]
+        if chunk and len(chunk) + len(block) + 2 > 1900:
+            requests.post(webhook_url, json={"content": chunk}, timeout=15).raise_for_status()
+            chunk = ""
+        chunk = f"{chunk}\n\n{block}" if chunk else block
+    if chunk:
+        requests.post(webhook_url, json={"content": chunk}, timeout=15).raise_for_status()
+
+
+# ---------- Main ----------
+
+def main() -> None:
+    yt_key = os.environ["YOUTUBE_API_KEY"]
+    webhook_url = os.environ.get("NOTIFY_WEBHOOK_URL", "")
+    seen = load_seen()
+    errors = []
+
+    # Sources indépendantes : une panne de l'une ne bloque pas l'autre
+    try:
+        rss_videos = fetch_targeted_shows()
+    except Exception as e:
+        errors.append(f"RSS : {e}")
+        rss_videos = []
+
+    try:
+        search_videos = search_recent_videos(yt_key)
+    except Exception as e:
+        errors.append(f"search.list : {e}")
+        search_videos = []
+
+    rss_new = {v["id"]: v for v in rss_videos if v["id"] not in seen}
+    search_new = {
+        v["id"]: v for v in search_videos
+        if v["id"] not in seen and v["id"] not in rss_new
+    }
+
+    # Pré-filtre local, puis tri IA (avec repli sur la liste brute)
+    candidates = []
+    for v in search_new.values():
+        v["groups"] = detect_groups(v)
+        if v["groups"]:
+            candidates.append(v)
+
+    if candidates:
+        try:
+            candidates = filter_by_audience(yt_key, candidates)
+        except Exception as e:  # on garde les candidats, mais l'erreur reste visible
+            errors.append(f"channels.list : {e}")
+
+    selected_search = candidates
+    if candidates:
+        try:
+            selected_search = filter_with_ai(candidates)
+        except Exception as e:
+            print(f"Tri IA indisponible ({e}), envoi de la liste brute.", file=sys.stderr)
+
+    selected = list(rss_new.values()) + selected_search
+
+    if selected:
+        try:
+            send_webhook(webhook_url, build_text(selected))
+        except requests.RequestException as e:
+            # Rien n'est marqué comme vu : nouvel essai au prochain passage
+            print(f"Échec de la notification : {e}", file=sys.stderr)
+            sys.exit(1)
+
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+    for vid in list(rss_new) + list(search_new):
+        seen[vid] = now
+    save_seen(seen)
+
+    print(f"{len(rss_new)} RSS, {len(search_new)} recherche ({len(candidates)} candidates), "
+          f"{len(selected)} envoyées.")
+
+    if errors:
+        for err in errors:
+            print(f"Erreur source -> {err}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
