@@ -1,0 +1,43 @@
+# À placer dans .github/workflows/veille_membres.yml
+name: Veille membres
+
+on:
+  schedule:
+    - cron: "30 6,18 * * *"   # 2 fois par jour (heure UTC : 7h30 et 19h30 en hiver en France)
+  workflow_dispatch:
+
+permissions:
+  contents: write            # nécessaire pour committer seen_videos.json
+
+concurrency:
+  group: veille-kpop         # même groupe que veille_kpop.yml : jamais en même temps
+  cancel-in-progress: false
+
+jobs:
+  membres:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Lancer la veille des membres
+        env:
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
+          NOTIFY_WEBHOOK_MEMBRES: ${{ secrets.NOTIFY_WEBHOOK_MEMBRES }}
+        run: python veille_membres.py
+
+      - name: Sauvegarder l'historique
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add seen_videos.json
+          git diff --staged --quiet || (git commit -m "maj historique membres" && git push)
