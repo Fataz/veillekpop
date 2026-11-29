@@ -19,23 +19,28 @@ HOURS_BACK = 5
 # Requête OR unique : 100 unités par appel (600/jour à raison d'un passage toutes les 4 h)
 QUERY_OR = (
     '"BABYMONSTER"|"ILLIT"|"RESCENE"|"NMIXX"|"aespa"|"OURBIRTHDAY"|'
-    '"ALLDAY PROJECT"|"MEOVV"|"i-dle"|"(G)I-DLE"|"LE SSERAFIM"|"ITZY"|"izna"'
+    '"ALLDAY PROJECT"|"MEOVV"|"i-dle"|"(G)I-DLE"|"LE SSERAFIM"|"ITZY"|"izna"|"Hearts2Hearts"|"EVERGLOW"|"TUIDE"|'
+    '"베이비몬스터"|"아일릿"|"리센느"|"엔믹스"|"에스파"|"아워벌스데이"|'
+    '"올데이 프로젝트"|"미야오"|"여자아이들"|"르세라핌"|"이즈나"|"하츠투하츠"|"에버글로우"|"튜이드"'
 )
 
 # Motifs de détection locale (le mot "idle" seul est volontairement exclu)
 GROUPS = {
-    "BABYMONSTER": r"baby\s?monster",
-    "ILLIT": r"\billit\b",
-    "RESCENE": r"\brescene\b",
-    "NMIXX": r"\bnmixx\b",
-    "aespa": r"\baespa\b",
-    "OURBIRTHDAY": r"\bour\s?birthday\b",
-    "ALLDAY PROJECT": r"\ball\s?day\s?project\b",
-    "MEOVV": r"\bmeovv\b",
-    "(G)I-DLE": r"\(?g\)?[\s-]?i-?dle\b|\bi-dle\b|여자아이들",
-    "LE SSERAFIM": r"\ble\s?sserafim\b",
-    "ITZY": r"\bitzy\b",
-    "izna": r"\bizna\b",
+    "BABYMONSTER": r"baby\s?monster|베이비\s?몬스터",
+    "ILLIT": r"\billit\b|아일릿",
+    "RESCENE": r"\brescene\b|리센느",
+    "NMIXX": r"\bnmixx\b|엔믹스",
+    "aespa": r"\baespa\b|에스파",
+    "OURBIRTHDAY": r"\bour\s?birthday\b|아워\s?[벌버]스데이",
+    "ALLDAY PROJECT": r"\ball\s?day\s?project\b|올데이\s?프로젝트",
+    "MEOVV": r"\bmeovv\b|미야오",
+    "(G)I-DLE": r"\(?g\)?[\s-]?i-?dle\b|\bi-dle\b|\(?여자\)?아이들",
+    "LE SSERAFIM": r"\ble\s?sserafim\b|르세라핌",
+    "ITZY": r"\bitzy\b",  # "있지" est un mot courant en coréen : volontairement exclu
+    "izna": r"\bizna\b|이즈나",
+    "Hearts2Hearts": r"hearts\s?2\s?hearts|하츠\s?투\s?하츠",
+    "EVERGLOW": r"\beverglow\b|에버글로우",
+    "TUIDE": r"\btuide\b|튜이드",
 }
 GROUP_PATTERNS = {g: re.compile(p, re.IGNORECASE) for g, p in GROUPS.items()}
 
@@ -213,10 +218,19 @@ def filter_with_ai(videos: list[dict]) -> list[dict]:
         for v in videos
     ]
     prompt = (
-        "Tu filtres des vidéos YouTube pour une veille K-pop. Garde uniquement "
-        "les vidéos réellement liées à l'un des groupes de 'groups_detected' "
-        "(clips, performances, teasers, émissions, interviews, fancams). "
-        "Écarte les faux positifs (autre sujet, simple mention). "
+        "Tu filtres des vidéos YouTube pour une veille K-pop. Le but : ne garder "
+        "que les contenus qui concernent vraiment l'un des groupes de "
+        "'groups_detected', publiés par une source liée à la K-pop ou à la "
+        "musique (média, émission musicale ou TV, label, chaîne de fancams, "
+        "chaîne de danse ou de musique).\n"
+        "GARDE : clips, teasers, performances, émissions, interviews, "
+        "apparitions TV, fancams, contenus officiels.\n"
+        "ÉCARTE : les créateurs ou chaînes sans lien avec la K-pop (sport, "
+        "patinage, humour, vlogs, jeux, lifestyle, etc.) qui ne font que citer "
+        "ou reprendre le groupe ou son nom en hashtag, les simples mentions, "
+        "les réactions, les covers amateurs et le clickbait. Un hashtag du "
+        "groupe dans le titre ne suffit pas : le sujet de la vidéo doit être "
+        "le groupe. Dans le doute sur un créateur extérieur, écarte.\n"
         "Renvoie la liste JSON des vidéos retenues avec leur `id` et le nom du "
         "`group` principal concerné.\n\n"
         f"{json.dumps(compact, ensure_ascii=False)}"
