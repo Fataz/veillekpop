@@ -15,6 +15,11 @@ from pydantic import BaseModel
 SEEN_FILE = Path("seen_videos.json")
 KEEP_DAYS = 30
 HOURS_BACK = 5
+MAX_PAGES = 2                 # 50 résultats par page
+REGION_CODE = "KR"            # oriente les résultats vers la Corée (None pour désactiver)
+RELEVANCE_LANGUAGE = "ko"     # oriente vers le contenu coréen (None pour désactiver)
+
+HANGUL_RE = re.compile(r"[가-힣]")
 
 # Requête OR unique : 100 unités par appel (600/jour à raison d'un passage toutes les 4 h)
 QUERY_OR = (
@@ -144,10 +149,15 @@ def search_recent_videos(api_key: str, hours_back: int = HOURS_BACK) -> list[dic
         "maxResults": 50,
         "key": api_key,
     }
+    if REGION_CODE:
+        params["regionCode"] = REGION_CODE
+    if RELEVANCE_LANGUAGE:
+        params["relevanceLanguage"] = RELEVANCE_LANGUAGE
+
     url = "https://www.googleapis.com/youtube/v3/search"
     videos = []
 
-    for _ in range(2):  # 2e page seulement si la 1re est pleine (+100 unités)
+    for page in range(MAX_PAGES):  # 2e page seulement si la 1re est pleine (+100 unités)
         resp = requests.get(url, params=params, timeout=20)
         resp.raise_for_status()
         payload = resp.json()
@@ -174,29 +184,33 @@ def search_recent_videos(api_key: str, hours_back: int = HOURS_BACK) -> list[dic
     return videos
 
 
-def filter_by_audience(api_key: str, videos: list[dict]) -> list[dict]:
-    """Garde les chaînes de confiance et celles au-dessus de MIN_SUBSCRIBERS
-    (channels.list : 1 unité par lot de 50 chaînes). Compteur masqué = refusé."""
+def filter_korean_audience(api_key: str, videos: list[dict]) -> list[dict]:
+    """Garde les chaînes coréennes (pays KR ou hangul dans le nom) au-dessus de
+    MIN_SUBSCRIBERS, plus les chaînes de confiance (channels.list : 1 unité par
+    lot de 50 chaînes). Compteur masqué = refusé."""
     ids = sorted({v["channel_id"] for v in videos if v.get("channel_id")})
-    counts: dict[str, int | None] = {}
+    info: dict[str, dict] = {}
     for i in range(0, len(ids), 50):
         resp = requests.get(
             "https://www.googleapis.com/youtube/v3/channels",
-            params={"part": "statistics", "id": ",".join(ids[i:i + 50]), "key": api_key},
+            params={"part": "snippet,statistics", "id": ",".join(ids[i:i + 50]), "key": api_key},
             timeout=20,
         )
         resp.raise_for_status()
         for ch in resp.json().get("items", []):
             st = ch.get("statistics", {})
-            counts[ch["id"]] = None if st.get("hiddenSubscriberCount") else int(st.get("subscriberCount", 0))
+            subs = None if st.get("hiddenSubscriberCount") else int(st.get("subscriberCount", 0))
+            info[ch["id"]] = {"country": ch.get("snippet", {}).get("country", ""), "subs": subs}
 
     kept = []
     for v in videos:
         if v["channel"].strip().lower() in TRUSTED_LOWER:
             kept.append(v)
             continue
-        n = counts.get(v.get("channel_id"))
-        if n is not None and n >= MIN_SUBSCRIBERS:
+        meta = info.get(v.get("channel_id"), {})
+        korean = meta.get("country") == "KR" or bool(HANGUL_RE.search(v["channel"]))
+        big = meta.get("subs") is not None and meta["subs"] >= MIN_SUBSCRIBERS
+        if korean and big:
             kept.append(v)
     return kept
 
@@ -220,8 +234,8 @@ def filter_with_ai(videos: list[dict]) -> list[dict]:
     prompt = (
         "Tu filtres des vidéos YouTube pour une veille K-pop. Le but : ne garder "
         "que les contenus qui concernent vraiment l'un des groupes de "
-        "'groups_detected', publiés par une source liée à la K-pop ou à la "
-        "musique (média, émission musicale ou TV, label, chaîne de fancams, "
+        "'groups_detected', publiés par une source coréenne liée à la K-pop ou à "
+        "la musique (média, émission musicale ou TV, label, chaîne de fancams, "
         "chaîne de danse ou de musique).\n"
         "GARDE : clips, teasers, performances, émissions, interviews, "
         "apparitions TV, fancams, contenus officiels.\n"
@@ -304,7 +318,7 @@ def main() -> None:
         if v["id"] not in seen and v["id"] not in rss_new
     }
 
-    # Pré-filtre local, puis tri IA (avec repli sur la liste brute)
+    # Pré-filtre local, puis chaînes coréennes + audience, puis tri IA
     candidates = []
     for v in search_new.values():
         v["groups"] = detect_groups(v)
@@ -313,7 +327,7 @@ def main() -> None:
 
     if candidates:
         try:
-            candidates = filter_by_audience(yt_key, candidates)
+            candidates = filter_korean_audience(yt_key, candidates)
         except Exception as e:  # on garde les candidats, mais l'erreur reste visible
             errors.append(f"channels.list : {e}")
 
