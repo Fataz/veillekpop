@@ -15,10 +15,9 @@ from pydantic import BaseModel
 SEEN_FILE = Path("seen_videos.json")
 KEEP_DAYS = 30
 HOURS_BACK = 5
-MAX_PAGES = 2                 # 50 résultats par page
-REGION_CODE = "KR"            # oriente les résultats vers la Corée (None pour désactiver)
-RELEVANCE_LANGUAGE = "ko"     # oriente vers le contenu coréen (None pour désactiver)
-
+MAX_PAGES = 2  # 50 résultats par page
+REGION_CODE = "KR"  # oriente les résultats vers la Corée (None pour désactiver)
+RELEVANCE_LANGUAGE = "ko"  # oriente vers le contenu coréen (None pour désactiver)
 HANGUL_RE = re.compile(r"[가-힣]")
 
 # Requête OR unique : 100 unités par appel (600/jour à raison d'un passage toutes les 4 h)
@@ -51,23 +50,25 @@ GROUP_PATTERNS = {g: re.compile(p, re.IGNORECASE) for g, p in GROUPS.items()}
 
 # Chaînes officielles déjà suivies (ex. dans NewPipe) : ignorées dans la recherche.
 # Comparaison sur le nom exact de la chaîne, sans tenir compte de la casse : à ajuster.
-IGNORED_CHANNELS = {
-    "BABYMONSTER", "ILLIT", "RESCENE", "NMIXX", "aespa", "MEOVV",
-    "(G)I-DLE", "i-dle", "LE SSERAFIM", "ITZY", "izna",
-}
+IGNORED_CHANNELS = {}
 IGNORED_LOWER = {c.lower() for c in IGNORED_CHANNELS}
 
 # Filtre d'audience sur la recherche (le RSS n'est pas concerné)
-MIN_SUBSCRIBERS = 100_000          # en dessous, la chaîne est écartée
-TRUSTED_CHANNELS = set()           # toujours acceptées, quel que soit le nombre d'abonnés
-BLOCKED_CHANNELS = set()           # toujours refusées (à remplir au fil des alertes)
+MIN_SUBSCRIBERS = 100_000  # en dessous, la chaîne est écartée
+TRUSTED_CHANNELS = set()  # toujours acceptées, quel que soit le nombre d'abonnés
+BLOCKED_CHANNELS = set()  # toujours refusées (à remplir au fil des alertes)
 TRUSTED_LOWER = {c.lower() for c in TRUSTED_CHANNELS}
 BLOCKED_LOWER = {c.lower() for c in BLOCKED_CHANNELS}
+
+# Filtre de durée sur la recherche : on ne garde que les vidéos de plus de 5 minutes
+MIN_DURATION_SECONDS = 5 * 60
+DURATION_RE = re.compile(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?")
 
 
 class FilteredVideo(BaseModel):
     id: str
     group: str
+
 
 # Flux RSS gratuits (0 unité de quota) : émissions où un membre est MC.
 # Les vidéos retenues ici contournent le tri IA.
@@ -82,7 +83,6 @@ SHOW_FILTERS = [
 
 
 # ---------- Historique ----------
-
 def load_seen() -> dict[str, str]:
     if not SEEN_FILE.exists():
         return {}
@@ -113,7 +113,6 @@ def save_seen(seen: dict[str, str]) -> None:
 
 
 # ---------- Sources ----------
-
 def fetch_targeted_shows() -> list[dict]:
     videos = []
     for cfg in SHOW_FILTERS:
@@ -153,10 +152,8 @@ def search_recent_videos(api_key: str, hours_back: int = HOURS_BACK) -> list[dic
         params["regionCode"] = REGION_CODE
     if RELEVANCE_LANGUAGE:
         params["relevanceLanguage"] = RELEVANCE_LANGUAGE
-
     url = "https://www.googleapis.com/youtube/v3/search"
     videos = []
-
     for page in range(MAX_PAGES):  # 2e page seulement si la 1re est pleine (+100 unités)
         resp = requests.get(url, params=params, timeout=20)
         resp.raise_for_status()
@@ -201,7 +198,6 @@ def filter_korean_audience(api_key: str, videos: list[dict]) -> list[dict]:
             st = ch.get("statistics", {})
             subs = None if st.get("hiddenSubscriberCount") else int(st.get("subscriberCount", 0))
             info[ch["id"]] = {"country": ch.get("snippet", {}).get("country", ""), "subs": subs}
-
     kept = []
     for v in videos:
         if v["channel"].strip().lower() in TRUSTED_LOWER:
@@ -215,13 +211,32 @@ def filter_korean_audience(api_key: str, videos: list[dict]) -> list[dict]:
     return kept
 
 
+def filter_by_duration(api_key: str, videos: list[dict]) -> list[dict]:
+    """Garde les vidéos de plus de MIN_DURATION_SECONDS (videos.list : 1 unité
+    par lot de 50). Les lives/premières sans durée (P0D) sont écartés."""
+    ids = [v["id"] for v in videos]
+    durations: dict[str, int] = {}
+    for i in range(0, len(ids), 50):
+        resp = requests.get(
+            "https://www.googleapis.com/youtube/v3/videos",
+            params={"part": "contentDetails", "id": ",".join(ids[i:i + 50]), "key": api_key},
+            timeout=20,
+        )
+        resp.raise_for_status()
+        for item in resp.json().get("items", []):
+            m = DURATION_RE.fullmatch(item["contentDetails"].get("duration", ""))
+            if m:
+                h, mn, s = (int(x or 0) for x in m.groups())
+                durations[item["id"]] = h * 3600 + mn * 60 + s
+    return [v for v in videos if durations.get(v["id"], 0) > MIN_DURATION_SECONDS]
+
+
 def detect_groups(video: dict) -> list[str]:
     text = f'{video["title"]} {video["channel"]} {video.get("description", "")}'
     return [g for g, pat in GROUP_PATTERNS.items() if pat.search(text)]
 
 
 # ---------- Tri IA ----------
-
 def filter_with_ai(videos: list[dict]) -> list[dict]:
     """L'IA renvoie des IDs + un nom de groupe ; les liens restent ceux de Python."""
     client = genai.Client()  # lit GEMINI_API_KEY
@@ -268,7 +283,6 @@ def filter_with_ai(videos: list[dict]) -> list[dict]:
 
 
 # ---------- Notification ----------
-
 def build_text(videos: list[dict]) -> str:
     return "\n\n".join(
         f'**[{", ".join(v["groups"])}]** sur *{v["channel"]}* — {v["title"]}\n{v["url"]}'
@@ -292,7 +306,6 @@ def send_webhook(webhook_url: str, text: str) -> None:
 
 
 # ---------- Main ----------
-
 def main() -> None:
     yt_key = os.environ["YOUTUBE_API_KEY"]
     webhook_url = os.environ.get("NOTIFY_WEBHOOK_URL", "")
@@ -305,7 +318,6 @@ def main() -> None:
     except Exception as e:
         errors.append(f"RSS : {e}")
         rss_videos = []
-
     try:
         search_videos = search_recent_videos(yt_key)
     except Exception as e:
@@ -318,7 +330,7 @@ def main() -> None:
         if v["id"] not in seen and v["id"] not in rss_new
     }
 
-    # Pré-filtre local, puis chaînes coréennes + audience, puis tri IA
+    # Pré-filtre local, puis chaînes coréennes + audience, puis durée, puis tri IA
     candidates = []
     for v in search_new.values():
         v["groups"] = detect_groups(v)
@@ -330,6 +342,12 @@ def main() -> None:
             candidates = filter_korean_audience(yt_key, candidates)
         except Exception as e:  # on garde les candidats, mais l'erreur reste visible
             errors.append(f"channels.list : {e}")
+
+    if candidates:
+        try:
+            candidates = filter_by_duration(yt_key, candidates)
+        except Exception as e:  # on garde les candidats, mais l'erreur reste visible
+            errors.append(f"videos.list : {e}")
 
     selected_search = candidates
     if candidates:
@@ -355,7 +373,6 @@ def main() -> None:
 
     print(f"{len(rss_new)} RSS, {len(search_new)} recherche ({len(candidates)} candidates), "
           f"{len(selected)} envoyées.")
-
     if errors:
         for err in errors:
             print(f"Erreur source -> {err}", file=sys.stderr)
