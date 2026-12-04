@@ -208,6 +208,9 @@ def filter_korean_audience(api_key: str, videos: list[dict]) -> list[dict]:
         big = meta.get("subs") is not None and meta["subs"] >= MIN_SUBSCRIBERS
         if korean and big:
             kept.append(v)
+        else:
+            print(f"[rejeté] {v['channel']} | pays={meta.get('country') or '?'} | "
+                  f"abonnés={meta.get('subs')} | coréen={korean} | {v['title'][:40]}")
     return kept
 
 
@@ -228,7 +231,14 @@ def filter_by_duration(api_key: str, videos: list[dict]) -> list[dict]:
             if m:
                 h, mn, s = (int(x or 0) for x in m.groups())
                 durations[item["id"]] = h * 3600 + mn * 60 + s
-    return [v for v in videos if durations.get(v["id"], 0) > MIN_DURATION_SECONDS]
+    kept = []
+    for v in videos:
+        d = durations.get(v["id"], 0)
+        if d > MIN_DURATION_SECONDS:
+            kept.append(v)
+        else:
+            print(f"[trop court] {v['channel']} | {d // 60}:{d % 60:02d} | {v['title'][:40]}")
+    return kept
 
 
 def detect_groups(video: dict) -> list[str]:
@@ -265,7 +275,7 @@ def filter_with_ai(videos: list[dict]) -> list[dict]:
         f"{json.dumps(compact, ensure_ascii=False)}"
     )
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=prompt,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
