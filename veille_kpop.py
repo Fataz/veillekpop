@@ -14,7 +14,7 @@ from pydantic import BaseModel
 
 SEEN_FILE = Path("seen_videos.json")
 KEEP_DAYS = 30
-HOURS_BACK = 5
+HOURS_BACK = 240
 MAX_PAGES = 2  # 50 résultats par page
 REGION_CODE = "KR"  # oriente les résultats vers la Corée (None pour désactiver)
 RELEVANCE_LANGUAGE = "ko"  # oriente vers le contenu coréen (None pour désactiver)
