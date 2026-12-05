@@ -13,6 +13,7 @@ from google.genai import types
 from pydantic import BaseModel
 
 SEEN_FILE = Path("seen_videos.json")
+CHANNELS_CACHE = Path("channel_ids.json")
 KEEP_DAYS = 30
 HOURS_BACK = 240
 MAX_PAGES = 2  # 50 résultats par page
@@ -60,9 +61,51 @@ BLOCKED_CHANNELS = set()  # toujours refusées (à remplir au fil des alertes)
 TRUSTED_LOWER = {c.lower() for c in TRUSTED_CHANNELS}
 BLOCKED_LOWER = {c.lower() for c in BLOCKED_CHANNELS}
 
-# Filtre de durée sur la recherche : on ne garde que les vidéos de plus de 5 minutes
-MIN_DURATION_SECONDS = 5 * 60
+# Filtre de durée (chaînes officielles + recherche) : seulement les vidéos de plus de 5 minutes
+MIN_DURATION_SECONDS = 3* 60
 DURATION_RE = re.compile(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?")
+
+# Chaînes officielles des groupes : tout ce qu'elles publient (de plus de 5 min) est retenu
+OFFICIAL_KPOP_CHANNELS = {
+    "BABYMONSTER": "@BABYMONSTER",
+    "ILLIT": "@ILLIT_official",
+    "RESCENE": "@RESCENE_official",
+    "NMIXX": "@NMIXXOfficial",
+    "aespa": "@aespa",
+    "OURBIRTHDAY": "@OURBIRTHDAY",
+    "ALLDAY PROJECT": "@ALLDAY_PROJECT",
+    "MEOVV": "@MEOVV_OFFICIAL",
+    "(G)I-DLE": "@official_i_dle",
+    "LE SSERAFIM": "@LESSERAFIM_official",
+    "ITZY": "@ITZY",
+    "izna": "@izna_offcl",
+    "Hearts2Hearts": "@Hearts2Hearts",
+    "EVERGLOW": "@everglow_offcl",
+    "TUIDE": "@TUIDE_official",
+}
+
+# Chaînes TV et émissions : retenues seulement si un de tes groupes est détecté
+VARIETY_AND_TV_CHANNELS = {
+    "KBS Kpop": "@KBSKpop",
+    "M2 (Mnet)": "@M2",
+    "MBC WORLD": "@MBCWORLD",
+    "MBCkpop": "@MBCkpop",
+    "KBS WORLD TV": "@KBSWORLDTV",
+    "SBS KPOP": "@SBSKPOP",
+    "SBS Entertainment": "@SBSEntertainment",
+    "Knowing Bros (JTBC)": "@knowingbros",
+    "Mnet KPOP": "@MnetKPOP",
+    "SBS KPOP X INKIGAYO": "UCS_hnpJLQTvBkqALgapi_4g",
+}
+
+# (handle ou ID "UC...", tag fixe du groupe ou None)
+# tag None (TV) : retenu seulement si un de tes groupes est détecté.
+# Les handles non résolus sont signalés dans les logs.
+OFFICIAL_CHANNELS = [
+    (handle, group) for group, handle in OFFICIAL_KPOP_CHANNELS.items()
+] + [
+    (handle, None) for handle in VARIETY_AND_TV_CHANNELS.values()
+]
 
 
 class FilteredVideo(BaseModel):
@@ -113,6 +156,84 @@ def save_seen(seen: dict[str, str]) -> None:
 
 
 # ---------- Sources ----------
+def resolve_channels(api_key: str) -> dict[str, str]:
+    """Convertit les handles en ID de chaîne (1 unité par handle, une seule
+    fois : le résultat est mis en cache dans channel_ids.json)."""
+    cache: dict[str, str] = {}
+    if CHANNELS_CACHE.exists():
+        try:
+            cache = json.loads(CHANNELS_CACHE.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            pass
+    changed = False
+    for ref, _ in OFFICIAL_CHANNELS:
+        if ref in cache:
+            continue
+        if ref.startswith("UC"):
+            cache[ref] = ref
+            changed = True
+            continue
+        try:
+            resp = requests.get(
+                "https://www.googleapis.com/youtube/v3/channels",
+                params={"part": "id", "forHandle": ref, "key": api_key},
+                timeout=20,
+            )
+            resp.raise_for_status()
+        except requests.RequestException as e:
+            print(f"[officiel] résolution impossible pour {ref} : {e}", file=sys.stderr)
+            continue
+        items = resp.json().get("items", [])
+        if items:
+            cache[ref] = items[0]["id"]
+            changed = True
+        else:
+            print(f"[officiel] handle introuvable : {ref}", file=sys.stderr)
+    if changed:
+        CHANNELS_CACHE.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+    return cache
+
+
+def fetch_official_channels(api_key: str, hours_back: int = HOURS_BACK) -> list[dict]:
+    """Flux RSS des chaînes officielles (0 unité de quota par flux)."""
+    ids = resolve_channels(api_key)
+    limit = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours_back)
+    videos = []
+    for ref, tag in OFFICIAL_CHANNELS:
+        cid = ids.get(ref)
+        if not cid:
+            continue
+        try:
+            resp = requests.get(
+                f"https://www.youtube.com/feeds/videos.xml?channel_id={cid}", timeout=20
+            )
+            resp.raise_for_status()
+        except requests.RequestException as e:
+            print(f"[officiel] {ref} : {e}", file=sys.stderr)
+            continue
+        parsed = feedparser.parse(resp.content)
+        channel = parsed.feed.get("title", ref)
+        for entry in parsed.entries:
+            vid_id = getattr(entry, "yt_videoid", "")
+            if not vid_id or not getattr(entry, "published_parsed", None):
+                continue
+            published = dt.datetime(*entry.published_parsed[:6], tzinfo=dt.timezone.utc)
+            if published < limit:
+                continue
+            video = {
+                "id": vid_id,
+                "title": getattr(entry, "title", ""),
+                "channel": channel,
+                "description": getattr(entry, "summary", ""),
+                "url": f"https://www.youtube.com/watch?v={vid_id}",
+            }
+            groups = [tag] if tag else detect_groups(video)
+            if groups:
+                video["groups"] = groups
+                videos.append(video)
+    return videos
+
+
 def fetch_targeted_shows() -> list[dict]:
     videos = []
     for cfg in SHOW_FILTERS:
@@ -322,7 +443,13 @@ def main() -> None:
     seen = load_seen()
     errors = []
 
-    # Sources indépendantes : une panne de l'une ne bloque pas l'autre
+    # Sources indépendantes : une panne de l'une ne bloque pas les autres.
+    # 1) Chaînes officielles (groupes + TV coréennes) en premier
+    try:
+        official_videos = fetch_official_channels(yt_key)
+    except Exception as e:
+        errors.append(f"officiel : {e}")
+        official_videos = []
     try:
         rss_videos = fetch_targeted_shows()
     except Exception as e:
@@ -334,13 +461,28 @@ def main() -> None:
         errors.append(f"search.list : {e}")
         search_videos = []
 
-    rss_new = {v["id"]: v for v in rss_videos if v["id"] not in seen}
+    official_new = {v["id"]: v for v in official_videos if v["id"] not in seen}
+    rss_new = {
+        v["id"]: v for v in rss_videos
+        if v["id"] not in seen and v["id"] not in official_new
+    }
     search_new = {
         v["id"]: v for v in search_videos
-        if v["id"] not in seen and v["id"] not in rss_new
+        if v["id"] not in seen and v["id"] not in official_new and v["id"] not in rss_new
     }
 
-    # Pré-filtre local, puis chaînes coréennes + audience, puis durée, puis tri IA
+    # Chaînes officielles : durée > 5 min seulement (pas de tri IA)
+    selected_official = list(official_new.values())
+    print(f"[debug] {len(official_videos)} officielles récentes, "
+          f"{len(selected_official)} nouvelles")
+    if selected_official:
+        try:
+            selected_official = filter_by_duration(yt_key, selected_official)
+            print(f"[debug] {len(selected_official)} officielles après durée > 5 min")
+        except Exception as e:  # on garde les vidéos, mais l'erreur reste visible
+            errors.append(f"videos.list (officiel) : {e}")
+
+    # Recherche : pré-filtre local, puis chaînes coréennes + audience, puis durée, puis tri IA
     candidates = []
     for v in search_new.values():
         v["groups"] = detect_groups(v)
@@ -371,7 +513,8 @@ def main() -> None:
         except Exception as e:
             print(f"Tri IA indisponible ({e}), envoi de la liste brute.", file=sys.stderr)
 
-    selected = list(rss_new.values()) + selected_search
+    # Ordre d'envoi : officielles d'abord, puis émissions ciblées, puis recherche
+    selected = selected_official + list(rss_new.values()) + selected_search
 
     if selected:
         try:
@@ -382,11 +525,12 @@ def main() -> None:
             sys.exit(1)
 
     now = dt.datetime.now(dt.timezone.utc).isoformat()
-    for vid in list(rss_new) + list(search_new):
+    for vid in list(official_new) + list(rss_new) + list(search_new):
         seen[vid] = now
     save_seen(seen)
 
-    print(f"{len(rss_new)} RSS, {len(search_new)} recherche ({len(candidates)} candidates), "
+    print(f"{len(official_new)} officielles ({len(selected_official)} retenues), "
+          f"{len(rss_new)} RSS, {len(search_new)} recherche ({len(candidates)} candidates), "
           f"{len(selected)} envoyées.")
     if errors:
         for err in errors:
